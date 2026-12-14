@@ -33,14 +33,24 @@ service cloud.firestore {
       allow delete: if coach() && request.auth.uid != uid;
     }
 
-    match /attendance/{id} {
-      allow read: if request.auth != null &&
-        (coach() || id.split('_')[1] == request.auth.uid);
-      allow create: if active()
-        && request.resource.data.uid == request.auth.uid
-        && id == request.resource.data.date + '_' + request.auth.uid;
-      allow delete: if coach();
+
+    match /attendance_sessions/{date} {
+      allow read: if active();
+      allow create, update, delete: if coach();
     }
+
+match /attendance/{id} {
+  allow read: if request.auth != null && (coach() || id.split('_')[1] == request.auth.uid);
+  allow create: if active()
+    && request.resource.data.uid == request.auth.uid
+    && id == request.resource.data.date + '_' + request.auth.uid
+    && request.resource.data.keys().hasOnly(['uid','name','date','ts'])
+    && request.resource.data.name == prof().name
+    && request.resource.data.ts == request.time
+    && exists(/databases/$(db)/documents/attendance_sessions/$(request.resource.data.date))
+    && get(/databases/$(db)/documents/attendance_sessions/$(request.resource.data.date)).data.closed == false;
+  allow delete: if coach();
+}
 
     match /games/{id} {
       allow read, write: if coach();

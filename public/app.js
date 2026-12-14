@@ -155,22 +155,258 @@ function lineupLines(){
 const V={
 checkin:{
   async load(){
-    const d=today();let mine=null,list=null;
-    try{const s=await getDoc(doc(db,'attendance',d+'_'+U.uid));mine=s.exists()?s.data():null}catch{}
-    if(P.role==='coach'){
-      const [s,us,rp]=await Promise.all([getDocs(query(collection(db,'attendance'),where('date','==',d))),safeGet('users'),safeGet('roster_players')]);
-      const num=Object.fromEntries([
-        ...(rp?.docs||[]).map(x=>x.data()).filter(p=>p.name).map(p=>[p.name,p.num||'']),
-        ...(us?.docs||[]).map(x=>x.data()).filter(u=>u.name).map(u=>[u.name,u.num||''])
-      ]);
-      list=s.docs.map(x=>x.data()).map(a=>({name:a.name,num:num[a.name]||num[a.uid]||'',t:a.ts?.toDate?.()})).sort((a,b)=>(a.t||0)-(b.t||0))}
-    return {d,mine,list}},
-  html({d,mine,list}){
-    let h=`<div class="cols"><section class="card" style="flex:1 1 320px;max-width:520px" aria-label="簽到"><p class="d">${md(d)}（${wd(d)}）</p><h2 style="font-size:22px">${esc(P.name)}${P.num?` <span class="d" style="font-weight:400">#${esc(P.num)}</span>`:''}</h2>`+
-      (mine?`<p class="ok">今天已經簽到${mine.ts?.toDate?' '+hm(mine.ts.toDate()):''}</p>`:'<button class="btn pri big" data-a="ci">簽到</button>')+'</section>';
-    if(list)h+=`<section class="card" style="flex:2 1 320px" aria-label="今日簽到名單"><div class="row"><h2>今日簽到</h2><span class="d">${list.length} 人</span></div>`+
-      (list.length?'<ul class="list">'+list.map(r=>`<li><span class="d">${r.num?'#'+esc(r.num):''}</span><span>${esc(r.name)}</span><span class="d num">${r.t?hm(r.t):''}</span></li>`).join('')+'</ul>':'<p class="empty">還沒有人簽到。</p>')+'</section>';
-    return h+'</div>'}},
+    const d = today();
+    const isCoach = P.role === 'coach';
+
+    const snapshot = await getDocs(
+      collection(db,'attendance_sessions')
+    );
+
+    const sessions = snapshot.docs.map(x => x.data());
+
+    const session = sessions.find(s => s.date === d);
+
+    const mySessions = sessions.filter(s =>
+      s.members.some(m => m.uid === U.uid)
+    );
+
+    let mine = null;
+    let list = [];
+    let history = [];
+
+    if(isCoach){
+      const records = await getDocs(
+        collection(db,'attendance')
+      );
+
+      list = records.docs.map(x => x.data());
+    }else{
+      const dates = [...new Set([
+        d,...mySessions.map(s => s.date)
+      ])];
+
+      const records = await Promise.all(
+        dates.map(date =>
+          getDoc(doc(db,'attendance',date+'_'+U.uid))
+        )
+      );
+
+      list = records.filter(x => x.exists())
+                    .map(x => x.data());
+    }
+
+    mine = list.find(a =>
+      a.date === d && a.uid === U.uid
+    );
+
+    history = sessions.filter(s => s.closed);
+
+    return {
+      d,mine,list,session,sessions,
+      history,isCoach
+    };
+  },
+
+  html({d,mine,list,session,sessions,history,isCoach}){
+
+    function status(record,s){
+      if(!record){
+        return s.closed ? '缺席' : '尚未簽到';
+      }
+
+      if(!record.ts?.toDate || !s.startAt?.toDate){
+        return '時間未確認';
+      }
+
+      const diff = record.ts.toDate()
+                 - s.startAt.toDate();
+
+      if(diff <= 0) return '準時';
+
+      return '遲到 '+Math.ceil(diff/60000)+' 分鐘';
+    }
+
+    function statistics(uid){
+      const events = history.filter(s =>
+        s.members.some(m => m.uid === uid)
+      );
+
+      let present = 0;
+      let punctual = 0;
+      let late = 0;
+
+      events.forEach(s => {
+        const a = list.find(r =>
+          r.uid === uid && r.date === s.date
+        );
+
+        if(a){
+          present++;
+
+          const result = status(a,s);
+
+          if(result === '準時') punctual++;
+          else if(result.startsWith('遲到')) late++;
+        }
+      });
+
+      const total = events.length;
+
+      return {
+        total,
+        present,
+        punctual,
+        late,
+        absent: total-present,
+        rate: total
+          ? (present/total*100).toFixed(1)+'%'
+          : '—',
+        punctualRate: total
+          ? (punctual/total*100).toFixed(1)+'%'
+          : '—'
+      };
+    }
+
+    let h = `<div class="cols">
+      <section class="card">
+        <h2>今日簽到</h2>
+        <p>${esc(d)}</p>
+        <h3>${esc(P.name)}</h3>`;
+
+    if(!session){
+      h += '<p>今天尚未安排集合活動</p>';
+    }else{
+      h += `<p>集合時間：${esc(session.time)}</p>`;
+
+      if(mine){
+        h += `<p>簽到時間：
+          ${mine.ts?.toDate
+            ? hm(mine.ts.toDate()) : '確認中'}
+          </p>
+          <p>${status(mine,session)}</p>`;
+      }else if(session.closed){
+        h += '<p>活動已結束</p>';
+      }else if(session.members.some(m=>m.uid===U.uid)){
+        h += '<button class="btn pri big" data-a="ci">簽到</button>';
+      }else{
+        h += '<p>不在本次應到名單</p>';
+      }
+    }
+
+    if(!isCoach){
+      const s = statistics(U.uid);
+
+      h += `
+        <hr>
+        <h2>個人出席統計</h2>
+        <p>應出席：${s.total} 次</p>
+        <p>實際出席：${s.present} 次</p>
+        <p>準時：${s.punctual} 次</p>
+        <p>遲到：${s.late} 次</p>
+        <p>缺席：${s.absent} 次</p>
+        <h3>出席率：${s.rate}</h3>
+        <p>準時率：${s.punctualRate}</p>`;
+    }
+
+    h += '</section>';
+
+    if(isCoach){
+      h += `
+        <section class="card">
+          <h2>集合時間設定</h2>
+
+          <label>集合日期
+            <input type="date"
+              id="sessionDate" value="${d}">
+          </label>
+
+          <label>集合時間
+            <input type="time" id="sessionTime">
+          </label>
+
+          <button class="btn pri"
+            data-a="saveSession">
+            建立集合活動
+          </button>
+        </section>`;
+
+      if(session){
+        h += `<section class="card">
+          <h2>今日出席名單</h2>
+          <p>應到：${session.members.length} 人</p>
+          <ul class="list">`;
+
+        session.members.forEach(m=>{
+          const a = list.find(r =>
+            r.uid === m.uid && r.date === d
+          );
+
+          h += `<li>
+            <span>${esc(m.name)}</span>
+            <span>${a?.ts?.toDate
+              ? hm(a.ts.toDate()) : '—'}</span>
+            <span>${status(a,session)}</span>
+          </li>`;
+        });
+
+        h += '</ul></section>';
+      }
+
+      h += '<section class="card"><h2>活動管理</h2>';
+
+      sessions.filter(s=>!s.closed).forEach(s=>{
+        h += `<p>${esc(s.date)} ${esc(s.time)}
+          <button class="btn"
+            data-a="closeSession"
+            data-id="${esc(s.date)}">
+            結束簽到
+          </button></p>`;
+      });
+
+      h += '</section>';
+
+      const members = new Map();
+
+      history.forEach(s =>
+        s.members.forEach(m => members.set(m.uid,m))
+      );
+
+      h += `<section class="card">
+        <h2>全隊出席率統計</h2>
+        <div style="overflow-x:auto">
+        <table>
+          <thead><tr>
+            <th>姓名</th>
+            <th>應到</th>
+            <th>準時</th>
+            <th>遲到</th>
+            <th>缺席</th>
+            <th>出席率</th>
+            <th>準時率</th>
+          </tr></thead><tbody>`;
+
+      members.forEach(m=>{
+        const s = statistics(m.uid);
+
+        h += `<tr>
+          <td>${esc(m.name)}</td>
+          <td>${s.total}</td>
+          <td>${s.punctual}</td>
+          <td>${s.late}</td>
+          <td>${s.absent}</td>
+          <td>${s.rate}</td>
+          <td>${s.punctualRate}</td>
+        </tr>`;
+      });
+
+      h += '</tbody></table></div></section>';
+    }
+
+    return h+'</div>';
+  }
+},
+
+
 
 roster:{
   async load(){
@@ -753,7 +989,83 @@ const A={
       await setDoc(doc(db,'users',c.user.uid),p);U=c.user;P=p;log('註冊完成，等待教練核准')}
     catch(x){log(msg(x))}
     busy=0;render()},
-  async ci(){const d=today();await setDoc(doc(db,'attendance',d+'_'+U.uid),{uid:U.uid,name:P.name,date:d,ts:serverTimestamp()});log('簽到完成');render()},
+
+
+  async saveSession(){
+    if(P.role !== 'coach') return;
+
+    const date = $('#sessionDate').value;
+    const time = $('#sessionTime').value;
+
+    if(!date || !time){
+      return log('請選擇日期及集合時間');
+    }
+
+    const users = await getDocs(collection(db,'users'));
+
+    const members = users.docs
+      .filter(x => x.data().role === 'player'
+                && x.data().status === 'active')
+      .map(x => ({
+        uid: x.id,
+        name: x.data().name
+      }));
+
+    const ref = doc(db,'attendance_sessions',date);
+    const old = await getDoc(ref);
+
+    if(old.exists()){
+      return log('當天已建立集合活動');
+    }
+
+    await setDoc(ref,{
+      date: date,
+      time: time,
+      startAt: new Date(date+'T'+time+':00+08:00'),
+      members: members,
+      closed: false,
+      created: serverTimestamp()
+    });
+
+    log('集合時間設定完成');
+    render();
+  },
+async closeSession(d){
+  if(P.role!=='coach')return;
+  const ref=doc(db,'attendance_sessions',d.id);
+  const s=await getDoc(ref);
+  if(!s.exists()||s.data().closed)return;
+  if(new Date()<s.data().startAt.toDate()){
+    return log('尚未到集合時間');
+  }
+  if(!confirm('確定結束簽到？未簽到球員將列為缺席。'))return;
+  await updateDoc(ref,{
+    closed:true,
+    closedAt:serverTimestamp()
+  });
+  log('活動已結束，出席率已更新');
+  render();
+},
+
+async ci(){
+  const d=today();
+  const s=await getDoc(doc(db,'attendance_sessions',d));
+  if(!s.exists())return log('今天沒有集合活動');
+  const session=s.data();
+  if(session.closed)return log('簽到已結束');
+  if(!session.members.some(m=>m.uid===U.uid))return log('不在應到名單內');
+  const ref=doc(db,'attendance',d+'_'+U.uid);
+  const old=await getDoc(ref);
+  if(old.exists())return log('今天已經簽到');
+  await setDoc(ref,{
+    uid:U.uid,
+    name:P.name,
+    date:d,
+    ts:serverTimestamp()
+  });
+  log('簽到完成');
+  render();
+},
   ap(d){return upd(d.id,{status:'active'},'已核准')},
   pr(d){if(d.id===U.uid||confirm('確定要把這位球員升為教練？'))return upd(d.id,{role:'coach',status:'active'},'已升為教練')},
   dm(d){if(d.id===U.uid&&!confirm('確定要把自己的身分降為球員？降為後將無法進入教練管理分頁，需由其他教練改回。'))return;if(d.id!==U.uid&&!confirm('確定要把這位教練降為球員？'))return;return upd(d.id,{role:'player'},'已降為球員')},
